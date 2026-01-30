@@ -224,12 +224,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      // Clean the updates object
+      // Clean the updates object - but preserve API keys and boolean/null values
       const cleanedUpdates = Object.fromEntries(
-        Object.entries(updates).filter(([_, value]) => {
-          if (typeof value === 'string') return value.trim() !== '';
-          if (Array.isArray(value)) return value.length > 0;
-          return value !== null && value !== undefined;
+        Object.entries(updates).filter(([key, value]) => {
+          // Always include API key fields (even if null/empty to allow clearing)
+          if (key.includes('_api_key')) {
+            return true;
+          }
+          // Always include boolean values
+          if (typeof value === 'boolean') {
+            return true;
+          }
+          // Always include null values (for clearing fields)
+          if (value === null) {
+            return true;
+          }
+          // For strings, only filter out empty strings (not null)
+          if (typeof value === 'string') {
+            return value.trim() !== '';
+          }
+          // For arrays, check if they have content
+          if (Array.isArray(value)) {
+            return value.length > 0;
+          }
+          // Include all other non-undefined values
+          return value !== undefined;
         })
       );
 
@@ -247,10 +266,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (error) {
         console.error('Profile update error:', error);
+        
+        // Provide more helpful error message for schema issues
+        if (error.message && error.message.includes('schema cache')) {
+          const helpfulError = new Error(
+            'Database schema is out of sync. Please ensure migrations are applied. ' +
+            'If using Supabase, try refreshing the schema cache in the dashboard or running migrations.'
+          );
+          return { error: helpfulError };
+        }
+        
         return { error };
       }
       
-      setProfile(data);
+      if (data) {
+        setProfile(data);
+      }
       return { error: null };
     } catch (error) {
       console.error('Profile update exception:', error);

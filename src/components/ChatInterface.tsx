@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
-import { Send, Mic, MicOff, User, Bot, Loader2, Sparkles, Lightbulb, Leaf, Settings } from "lucide-react";
+import { Send, Mic, MicOff, User, Bot, Loader2, Sparkles, Lightbulb, Leaf, Settings, AlertCircle, RefreshCw } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/contexts/AuthContext';
 import useVoiceCommands from '@/hooks/useVoiceCommands';
@@ -13,6 +13,9 @@ import { supabase } from "@/integrations/supabase/client";
 import ReactMarkdown from 'react-markdown';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { SettingsComponent } from "@/components/Settings";
+import { ScanContextCard } from "@/components/chat/ScanContextCard";
+import { FollowUpWizard } from "@/components/chat/FollowUpWizard";
+import { ScanContext, FollowUpAnswers, mapDatabaseScanToContext, ChatMessage as ChatMessageType } from "@/types/scan-chat";
 
 interface Message {
   id: string;
@@ -20,16 +23,35 @@ interface Message {
   sender: 'user' | 'bot';
   timestamp: Date;
   type?: 'text' | 'image';
+  metadata?: {
+    scanId?: string;
+    scanContext?: ScanContext;
+    followUpAnswers?: FollowUpAnswers;
+  };
 }
 
 export function ChatInterface() {
+  const [searchParams] = useSearchParams();
+  const scanId = searchParams.get('scanId');
+
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputMessage, setInputMessage] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Scan context state
+  const [scanContext, setScanContext] = useState<ScanContext | null>(null);
+  const [scanLoading, setScanLoading] = useState(false);
+  const [followUpAnswers, setFollowUpAnswers] = useState<FollowUpAnswers | null>(null);
+  const [showFollowUpWizard, setShowFollowUpWizard] = useState(false);
+  const [followUpCompleted, setFollowUpCompleted] = useState(false);
+
+  // Retry state
+  const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
+
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const { toast } = useToast();
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
 
   // Voice commands hook
   const voiceCommands = useVoiceCommands({
@@ -45,15 +67,61 @@ export function ChatInterface() {
     language: profile?.preferred_language === 'hindi' ? 'hi-IN' : 'en-US'
   });
 
+  // Fetch scan context when scanId is present
+  useEffect(() => {
+    const fetchScan = async () => {
+      if (!scanId) return;
+
+      setScanLoading(true);
+      try {
+        const { data, error } = await supabase
+          .from('plant_diseases')
+          .select('*')
+          .eq('id', scanId)
+          .single();
+
+        if (error || !data) {
+          console.error('Error fetching scan:', error);
+          toast({
+            title: "⚠️ Scan not found",
+            description: "The scan could not be loaded. You can still use the chat normally.",
+            variant: "destructive",
+          });
+          return;
+        }
+
+        // Get user's location from profile for weather context
+        const location = profile?.district && profile?.state
+          ? `${profile.district}, ${profile.state}`
+          : null;
+
+        const context = mapDatabaseScanToContext(data);
+        context.location = location;
+
+        setScanContext(context);
+        setShowFollowUpWizard(true);
+      } catch (err) {
+        console.error('Unexpected error:', err);
+        toast({
+          title: "Error loading scan",
+          description: "Something went wrong. Chat will continue without scan context.",
+          variant: "destructive",
+        });
+      } finally {
+        setScanLoading(false);
+      }
+    };
+
+    fetchScan();
+  }, [scanId, profile, toast]);
+
   // Initial welcome message
   useEffect(() => {
     const userName = profile?.full_name ? ` ${profile.full_name.split(' ')[0]}` : '';
     const locationInfo = profile?.district && profile?.state ? ` from ${profile.district}, ${profile.state}` : '';
     const cropInfo = profile?.crop_types?.length ? ` I see you grow ${profile.crop_types.join(', ')}.` : '';
-    
-    const welcomeMessage: Message = {
-      id: '1',
-      content: `🌱 Welcome to your **AI Farm Assistant**${userName}!${locationInfo ? ` I see you're${locationInfo}.` : ''}${cropInfo}
+
+    let welcomeContent = `🌱 Welcome to your **AI Farm Assistant**${userName}!${locationInfo ? ` I see you're${locationInfo}.` : ''}${cropInfo}
 
 I'm your personalized agricultural assistant, ready to help with:
 
@@ -63,13 +131,28 @@ I'm your personalized agricultural assistant, ready to help with:
 🌿 **Sustainable Practices** - Eco-friendly farming methods for ${profile?.soil_type || 'your soil type'}
 💰 **Market Insights** - Current pricing and market trends
 
-I can provide advice specific to your location, crops, and farming conditions. What agricultural challenge can I help you solve today?`,
+I can provide advice specific to your location, crops, and farming conditions. What agricultural challenge can I help you solve today?`;
+
+    // Modify welcome message if scan context is present
+    if (scanContext && !followUpCompleted) {
+      welcomeContent = `🔬 **Scan Analysis Mode**
+
+I see you have a scan result for **${scanContext.diseaseName}** on your ${scanContext.crop || 'plant'}.
+
+Please answer the quick questions above to help me provide the most accurate treatment advice. Once done, I'll analyze your scan and give you a detailed action plan.
+
+You can also skip the questions and ask me directly about your scan.`;
+    }
+
+    const welcomeMessage: Message = {
+      id: '1',
+      content: welcomeContent,
       sender: 'bot',
       timestamp: new Date(),
     };
-    
+
     setMessages([welcomeMessage]);
-  }, [profile]);
+  }, [profile, scanContext, followUpCompleted]);
 
   // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
@@ -81,116 +164,162 @@ I can provide advice specific to your location, crops, and farming conditions. W
     }
   }, [messages]);
 
-  const handleSendMessage = async () => {
-    if (!inputMessage.trim()) return;
+  // Handle follow-up wizard completion
+  const handleFollowUpComplete = async (answers: FollowUpAnswers) => {
+    setFollowUpAnswers(answers);
+    setShowFollowUpWizard(false);
+    setFollowUpCompleted(true);
+
+    // Automatically send the initial AI request with context
+    await sendScanAnalysisRequest(answers);
+  };
+
+  // Handle follow-up wizard skip
+  const handleFollowUpSkip = async () => {
+    setShowFollowUpWizard(false);
+    setFollowUpCompleted(true);
+
+    // Send AI request with just scan context (no follow-up answers)
+    await sendScanAnalysisRequest(null);
+  };
+
+  // Send scan analysis request to AI
+  const sendScanAnalysisRequest = async (answers: FollowUpAnswers | null) => {
+    if (!scanContext) return;
 
     const userMessage: Message = {
       id: Date.now().toString(),
-      content: inputMessage,
+      content: "Please analyze my recent scan and give me next steps.",
       sender: 'user',
       timestamp: new Date(),
+      metadata: {
+        scanId: scanContext.id,
+        scanContext,
+        followUpAnswers: answers || undefined,
+      },
     };
 
     setMessages(prev => [...prev, userMessage]);
-    const currentMessage = inputMessage;
-    setInputMessage("");
     setIsLoading(true);
 
-    // Create a unique loading message ID
+    await sendMessageToAI("Please analyze my recent scan and give me next steps.", scanContext, answers);
+  };
+
+  // Retry failed message
+  const handleRetry = async () => {
+    if (!lastFailedMessage) return;
+    setLastFailedMessage(null);
+    await sendMessageToAI(lastFailedMessage, scanContext, followUpAnswers);
+  };
+
+  // Core AI message sending logic
+  const sendMessageToAI = async (
+    message: string,
+    context: ScanContext | null,
+    answers: FollowUpAnswers | null
+  ) => {
     const loadingId = `loading-${Date.now()}`;
 
     try {
-      // Get API key and model from localStorage
-      const openRouterKey = localStorage.getItem("openRouterKey");
-      const selectedModel = localStorage.getItem("selectedModel") || "meta-llama/llama-3.2-3b-instruct:free";
-      
-      console.log('🚀 Starting robust chat request...', { 
-        hasApiKey: !!openRouterKey, 
+      // Get Gemini API key from profile or localStorage as fallback
+      const geminiApiKey = profile?.gemini_api_key || localStorage.getItem("geminiApiKey") || "";
+      const selectedModel = localStorage.getItem("selectedModel") || "gemini-2.0-flash";
+
+      console.log('🚀 Starting chat request...', {
+        hasApiKey: !!geminiApiKey,
+        apiKeyLength: geminiApiKey?.length || 0,
+        apiKeySource: profile?.gemini_api_key ? 'profile' : (localStorage.getItem("geminiApiKey") ? 'localStorage' : 'none'),
         model: selectedModel,
-        messagePreview: currentMessage.substring(0, 50) + '...',
-        timestamp: new Date().toISOString()
+        hasScanContext: !!context,
+        hasFollowUpAnswers: !!answers,
       });
-      
-      if (!openRouterKey || openRouterKey.trim() === "") {
+
+      if (!geminiApiKey || geminiApiKey.trim() === "") {
         const errorMessage: Message = {
           id: (Date.now() + 1).toString(),
-          content: "🔑 **API Key Required**\n\nPlease configure your OpenRouter API key to start chatting with the AI.\n\n**Steps:**\n1. Click the Settings button (⚙️) in the chat header\n2. Enter your OpenRouter API key\n3. Save and fetch models\n4. Select a model and start chatting!",
+          content: "🔑 **API Key Required**\n\nPlease configure your Gemini API key to start chatting with the AI.\n\n**Steps:**\n1. Click the Settings button (⚙️) in the chat header\n2. Enter your Gemini API key\n3. Save and start chatting!",
           sender: 'bot',
           timestamp: new Date(),
         };
         setMessages(prev => [...prev, errorMessage]);
+        setIsLoading(false);
         return;
       }
 
-      // Show enhanced loading state
+      // Show loading state
       const loadingMessage: Message = {
         id: loadingId,
-        content: '🤖 **Processing your request...**\n\n⚡ Connecting to AI farm expert\n🧠 Analyzing your agricultural question\n📊 Preparing comprehensive response',
+        content: context
+          ? '🔬 **Analyzing your scan...**\n\n⚡ Processing disease data\n🧠 Generating treatment recommendations\n📊 Preparing farmer-friendly advice'
+          : '🤖 **Processing your request...**\n\n⚡ Connecting to AI farm expert\n🧠 Analyzing your agricultural question\n📊 Preparing comprehensive response',
         sender: 'bot',
         timestamp: new Date(),
       };
       setMessages(prev => [...prev, loadingMessage]);
 
-      // Enhanced retry logic with exponential backoff
+      // Build the request payload
+      const requestPayload: any = {
+        message,
+        model: selectedModel,
+        apiKey: geminiApiKey,
+        userContext: profile ? {
+          location: profile.location,
+          district: profile.district,
+          state: profile.state,
+          crop_types: profile.crop_types,
+          soil_type: profile.soil_type,
+          region_type: profile.region_type,
+          preferred_language: profile.preferred_language,
+          role: profile.role
+        } : null,
+      };
+
+      // Add scan context if available
+      if (context) {
+        requestPayload.scanContext = context;
+      }
+
+      // Add follow-up answers if available
+      if (answers) {
+        requestPayload.followUpAnswers = answers;
+      }
+
+      // Retry logic
       let lastError: Error | null = null;
       let response = null;
-      
+
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          console.log(`🔄 Attempt ${attempt}/3: Calling chat-with-ai function...`);
-          
-          // Update loading message for retry attempts
+          console.log(`🔄 Attempt ${attempt}/3...`);
+
           if (attempt > 1) {
-            setMessages(prev => prev.map(msg => 
-              msg.id === loadingId 
+            setMessages(prev => prev.map(msg =>
+              msg.id === loadingId
                 ? { ...msg, content: `🔄 **Retry Attempt ${attempt}/3**\n\n⚡ Reconnecting to AI service\n🧠 Processing your question\n📊 Please wait a moment...` }
                 : msg
             ));
           }
 
-          // Create timeout promise for the entire operation
           const timeoutPromise = new Promise((_, reject) => {
             setTimeout(() => reject(new Error('Request timeout - Please try again')), 30000);
           });
 
-          // Race between supabase call and timeout
           const callPromise = supabase.functions.invoke('chat-with-ai', {
-            body: {
-              message: currentMessage,
-              model: selectedModel,
-              apiKey: openRouterKey,
-              userContext: profile ? {
-                location: profile.location,
-                district: profile.district,
-                state: profile.state,
-                crop_types: profile.crop_types,
-                soil_type: profile.soil_type,
-                region_type: profile.region_type,
-                preferred_language: profile.preferred_language,
-                role: profile.role
-              } : null
-            }
+            body: requestPayload
           });
 
           const result = await Promise.race([callPromise, timeoutPromise]);
           response = result as any;
-          
-          console.log(`✅ Attempt ${attempt} successful:`, { 
-            hasData: !!response.data, 
-            hasError: !!response.error,
-            timestamp: new Date().toISOString()
-          });
-          
-          break; // Success, exit retry loop
-          
+
+          console.log(`✅ Attempt ${attempt} successful`);
+          break;
+
         } catch (error) {
           lastError = error as Error;
           console.error(`❌ Attempt ${attempt} failed:`, error);
-          
+
           if (attempt < 3) {
-            // Exponential backoff: wait 1s, then 2s, then 4s
             const waitTime = Math.pow(2, attempt - 1) * 1000;
-            console.log(`⏳ Waiting ${waitTime}ms before retry...`);
             await new Promise(resolve => setTimeout(resolve, waitTime));
           }
         }
@@ -199,15 +328,15 @@ I can provide advice specific to your location, crops, and farming conditions. W
       // Remove loading message
       setMessages(prev => prev.filter(msg => msg.id !== loadingId));
 
-      // Handle the response or final error
       if (!response) {
         throw lastError || new Error('All retry attempts failed');
       }
 
       const { data, error } = response;
 
+      // Handle Supabase function invocation errors
       if (error) {
-        console.error('💥 Supabase function error:', error);
+        console.error('Supabase function error:', error);
         throw new Error(error.message || 'Failed to get AI response');
       }
 
@@ -215,11 +344,11 @@ I can provide advice specific to your location, crops, and farming conditions. W
         throw new Error('No response data received from AI service');
       }
 
-      // Handle user-friendly error messages from the API
-      if (data.userMessage) {
+      // Check for errors in the response body (edge function returns 200 but with error info)
+      if (data.error || data.userMessage) {
         const errorMessage: Message = {
           id: (Date.now() + 1).toString(),
-          content: data.userMessage,
+          content: data.userMessage || `🚨 **Error**: ${data.error || 'An error occurred'}\n\n**Click "Retry" below to try again.**`,
           sender: 'bot',
           timestamp: new Date(),
         };
@@ -227,7 +356,8 @@ I can provide advice specific to your location, crops, and farming conditions. W
         return;
       }
 
-      if (!data.response || data.response.trim() === '') {
+      // Check if response is empty or null
+      if (!data.response || (typeof data.response === 'string' && data.response.trim() === '')) {
         throw new Error('Empty response received from AI service');
       }
 
@@ -237,52 +367,24 @@ I can provide advice specific to your location, crops, and farming conditions. W
         sender: 'bot',
         timestamp: new Date(),
       };
-      
-      console.log('🎉 Successfully added AI response:', {
-        responseLength: data.response.length,
-        model: data.model,
-        timestamp: new Date().toISOString()
-      });
-      
+
       setMessages(prev => [...prev, botResponse]);
-      
-      // Show success toast for good responses
-      if (data.response.length > 100) {
-        toast({
-          title: "✅ Response Generated",
-          description: "Got expert agricultural advice from your AI assistant!",
-        });
-      }
 
     } catch (error) {
-      console.error('💥 Critical chat error:', error);
-      
-      // Remove any loading messages
-      setMessages(prev => prev.filter(msg => msg.id !== loadingId));
-      
-      // Determine error type and provide specific guidance
-      let errorTitle = "Chat Error";
-      let errorDescription = "An unexpected error occurred";
-      let errorContent = "";
+      console.error('💥 Chat error:', error);
 
+      setMessages(prev => prev.filter(msg => msg.id !== loadingId));
+      setLastFailedMessage(message);
+
+      let errorContent = "";
       if (error instanceof Error) {
-        if (error.message.includes('timeout') || error.message.includes('Failed to fetch')) {
-          errorTitle = "⏱️ Timeout Error";
-          errorDescription = "The request took too long to complete";
-          errorContent = `🕐 **Connection Timeout**\n\nThe AI service is taking longer than expected to respond.\n\n**What to try:**\n1. ✅ Check your internet connection\n2. 🔄 Try asking a simpler question\n3. ⚙️ Switch to a faster AI model in Settings\n4. 🔄 Try again in a few moments\n\n*The service may be experiencing high demand.*`;
-        } else if (error.message.includes('API key') || error.message.includes('401')) {
-          errorTitle = "🔑 API Key Error";
-          errorDescription = "Authentication failed";
-          errorContent = `🔑 **Authentication Problem**\n\n${error.message}\n\n**Solutions:**\n1. ⚙️ Check your API key in Settings\n2. 🆕 Generate a new API key if needed\n3. 💳 Verify your OpenRouter account has credits\n4. 🔄 Try saving your API key again`;
-        } else if (error.message.includes('credits') || error.message.includes('402')) {
-          errorTitle = "💳 Credits Error";
-          errorDescription = "Insufficient account credits";
-          errorContent = `💳 **Insufficient Credits**\n\nYour OpenRouter account is out of credits.\n\n**Solutions:**\n1. 💰 Add credits to your OpenRouter account\n2. 🆓 Switch to a free model\n3. ⏳ Wait for free tier reset\n4. 📞 Contact OpenRouter support`;
+        if (error.message.includes('timeout')) {
+          errorContent = `🕐 **Connection Timeout**\n\nThe AI service is taking longer than expected.\n\n**Click "Retry" below to try again.**`;
         } else {
-          errorContent = `🚨 **System Error**\n\n${error.message}\n\n**Troubleshooting:**\n1. 🌐 Check your internet connection\n2. ⚙️ Verify your API key in Settings\n3. 🔄 Try a different AI model\n4. ⏳ Wait a moment and try again\n5. 📞 Contact support if issue persists`;
+          errorContent = `🚨 **Error**: ${error.message}\n\n**Click "Retry" below to try again.**`;
         }
       }
-      
+
       const errorMessage: Message = {
         id: (Date.now() + 1).toString(),
         content: errorContent,
@@ -290,16 +392,39 @@ I can provide advice specific to your location, crops, and farming conditions. W
         timestamp: new Date(),
       };
       setMessages(prev => [...prev, errorMessage]);
-      
-      // Show error toast
+
       toast({
-        title: errorTitle,
-        description: errorDescription,
+        title: "Error",
+        description: "Failed to get AI response. Click Retry to try again.",
         variant: "destructive",
       });
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSendMessage = async () => {
+    if (!inputMessage.trim()) return;
+
+    const userMessage: Message = {
+      id: Date.now().toString(),
+      content: inputMessage,
+      sender: 'user',
+      timestamp: new Date(),
+      metadata: scanContext ? {
+        scanId: scanContext.id,
+        scanContext,
+        followUpAnswers: followUpAnswers || undefined,
+      } : undefined,
+    };
+
+    setMessages(prev => [...prev, userMessage]);
+    const currentMessage = inputMessage;
+    setInputMessage("");
+    setIsLoading(true);
+    setLastFailedMessage(null);
+
+    await sendMessageToAI(currentMessage, scanContext, followUpAnswers);
   };
 
   const handleVoiceInput = () => {
@@ -312,6 +437,14 @@ I can provide advice specific to your location, crops, and farming conditions. W
       handleSendMessage();
     }
   };
+
+  const handleClearScanContext = () => {
+    setScanContext(null);
+    setFollowUpAnswers(null);
+  };
+
+  // Disable input if follow-up wizard is showing
+  const inputDisabled = isLoading || (scanContext && showFollowUpWizard && !followUpCompleted);
 
   return (
     <div className="h-[700px] flex flex-col bg-gradient-to-br from-background via-background to-muted/20 rounded-xl border shadow-xl">
@@ -330,7 +463,7 @@ I can provide advice specific to your location, crops, and farming conditions. W
             </h3>
             <p className="text-sm text-muted-foreground flex items-center gap-1">
               <Leaf className="w-3 h-3" />
-              Your intelligent agricultural companion
+              {scanContext ? 'Analyzing your scan' : 'Your intelligent agricultural companion'}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -358,6 +491,23 @@ I can provide advice specific to your location, crops, and farming conditions. W
         </div>
       </div>
 
+      {/* Scan Context Card */}
+      {scanContext && (
+        <div className="px-6 pt-4">
+          <ScanContextCard scan={scanContext} onClose={handleClearScanContext} />
+        </div>
+      )}
+
+      {/* Follow-Up Wizard */}
+      {showFollowUpWizard && scanContext && (
+        <div className="px-6">
+          <FollowUpWizard
+            onComplete={handleFollowUpComplete}
+            onSkip={handleFollowUpSkip}
+          />
+        </div>
+      )}
+
       {/* Enhanced Messages Area */}
       <ScrollArea className="flex-1 p-6" ref={scrollAreaRef}>
         <div className="space-y-6">
@@ -371,34 +521,25 @@ I can provide advice specific to your location, crops, and farming conditions. W
                   <Bot className="w-5 h-5 text-white" />
                 </div>
               )}
-              
+
               <div
-                className={`max-w-[85%] rounded-2xl p-5 shadow-sm ${
-                  message.sender === 'user'
+                className={`max-w-[85%] rounded-2xl p-5 shadow-sm ${message.sender === 'user'
                     ? 'bg-gradient-to-r from-emerald-500 to-green-600 text-white ml-auto'
                     : 'bg-white border border-gray-100 shadow-md'
-                }`}
+                  }`}
               >
-                <div className={`prose prose-sm max-w-none ${
-                  message.sender === 'user' 
-                    ? 'prose-invert text-white' 
+                <div className={`prose prose-sm max-w-none ${message.sender === 'user'
+                    ? 'prose-invert text-white'
                     : 'prose-slate'
-                }`}>
+                  }`}>
                   <ReactMarkdown
                     components={{
-                      // Enhanced paragraph rendering
                       p: ({ children }) => <p className="mb-3 last:mb-0 leading-relaxed text-sm">{children}</p>,
-                      
-                      // Enhanced text formatting
                       strong: ({ children }) => <strong className="font-bold text-emerald-700">{children}</strong>,
                       em: ({ children }) => <em className="italic text-emerald-600">{children}</em>,
-                      
-                      // Enhanced lists
                       ul: ({ children }) => <ul className="my-3 ml-4 space-y-2 list-disc marker:text-emerald-500">{children}</ul>,
                       ol: ({ children }) => <ol className="my-3 ml-4 space-y-2 list-decimal marker:text-emerald-500">{children}</ol>,
                       li: ({ children }) => <li className="text-sm leading-relaxed pl-2">{children}</li>,
-                      
-                      // Enhanced headings with icons
                       h1: ({ children }) => (
                         <h1 className="text-lg font-bold mb-3 text-emerald-800 border-b border-emerald-200 pb-2 flex items-center gap-2">
                           <span className="text-emerald-600">🌾</span>{children}
@@ -419,16 +560,12 @@ I can provide advice specific to your location, crops, and farming conditions. W
                           <span className="w-2 h-2 bg-emerald-400 rounded-full"></span>{children}
                         </h4>
                       ),
-                      
-                      // Enhanced blockquotes
                       blockquote: ({ children }) => (
                         <blockquote className="border-l-4 border-emerald-300 pl-4 py-2 my-3 bg-emerald-50 italic text-emerald-800 rounded-r-lg">
                           <span className="text-emerald-600 text-lg mr-2">💡</span>
                           {children}
                         </blockquote>
                       ),
-                      
-                      // COMPLETELY REDESIGNED TABLE RENDERING
                       table: ({ children }) => (
                         <div className="overflow-x-auto my-6 rounded-lg border border-emerald-200 shadow-sm">
                           <table className="min-w-full bg-white">
@@ -456,8 +593,6 @@ I can provide advice specific to your location, crops, and farming conditions. W
                           {children}
                         </tr>
                       ),
-                      
-                      // Enhanced code blocks
                       code: ({ children }) => (
                         <code className="bg-emerald-100 text-emerald-800 px-2 py-1 rounded text-xs font-mono border">
                           {children}
@@ -473,9 +608,8 @@ I can provide advice specific to your location, crops, and farming conditions. W
                     {message.content}
                   </ReactMarkdown>
                 </div>
-                <p className={`text-xs mt-2 ${
-                  message.sender === 'user' ? 'text-white/70' : 'text-gray-500'
-                }`}>
+                <p className={`text-xs mt-2 ${message.sender === 'user' ? 'text-white/70' : 'text-gray-500'
+                  }`}>
                   {message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </p>
               </div>
@@ -487,7 +621,21 @@ I can provide advice specific to your location, crops, and farming conditions. W
               )}
             </div>
           ))}
-          
+
+          {/* Retry button */}
+          {lastFailedMessage && !isLoading && (
+            <div className="flex justify-center">
+              <Button
+                onClick={handleRetry}
+                variant="outline"
+                className="gap-2 border-red-200 text-red-600 hover:bg-red-50"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Retry
+              </Button>
+            </div>
+          )}
+
           {isLoading && (
             <div className="flex gap-4 justify-start">
               <div className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center flex-shrink-0 mt-1 shadow-lg">
@@ -511,16 +659,24 @@ I can provide advice specific to your location, crops, and farming conditions. W
 
       {/* ENHANCED FARMER-FRIENDLY INPUT AREA */}
       <div className="p-6 border-t bg-gradient-to-r from-emerald-50 via-green-50 to-teal-50 rounded-b-xl">
+        {/* Input disabled message */}
+        {inputDisabled && scanContext && showFollowUpWizard && (
+          <div className="flex items-center gap-2 mb-3 text-sm text-muted-foreground bg-blue-50 p-3 rounded-lg">
+            <AlertCircle className="w-4 h-4 text-blue-500" />
+            <span>Please answer the quick questions above or click "Skip" to start chatting</span>
+          </div>
+        )}
+
         <div className="flex gap-3">
           <div className="flex-1 relative">
             <Textarea
-              placeholder="🌾 Ask me anything about farming: diseases, planting, soil health, weather, market prices..."
+              placeholder={inputDisabled ? "Complete the questions above to chat..." : "🌾 Ask me anything about farming: diseases, planting, soil health, weather, market prices..."}
               value={inputMessage}
               onChange={(e) => setInputMessage(e.target.value)}
               onKeyPress={handleKeyPress}
               rows={3}
-              className="min-h-[80px] resize-none rounded-xl border-2 border-emerald-200 focus:border-emerald-400 focus:ring-emerald-400 text-base p-4 bg-white/80 backdrop-blur-sm"
-              disabled={isLoading}
+              className="min-h-[80px] resize-none rounded-xl border-2 border-emerald-200 focus:border-emerald-400 focus:ring-emerald-400 text-base p-4 bg-white/80 backdrop-blur-sm disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={inputDisabled}
             />
             <div className="absolute bottom-3 right-3 flex items-center gap-2">
               <Badge variant="outline" className="text-xs bg-white/90 text-emerald-700 border-emerald-200">
@@ -534,7 +690,7 @@ I can provide advice specific to your location, crops, and farming conditions. W
               onClick={handleVoiceInput}
               variant={voiceCommands.isListening ? "destructive" : "outline"}
               size="lg"
-              disabled={isLoading || !voiceCommands.isSupported}
+              disabled={inputDisabled || !voiceCommands.isSupported}
               className="h-[60px] w-[60px] rounded-xl shadow-sm border-2 border-emerald-200 hover:border-emerald-300"
               title={voiceCommands.isSupported ? "🎤 Speak your farming question" : "Voice input not supported"}
             >
@@ -549,7 +705,7 @@ I can provide advice specific to your location, crops, and farming conditions. W
             )}
             <Button
               onClick={handleSendMessage}
-              disabled={isLoading || !inputMessage.trim()}
+              disabled={inputDisabled || !inputMessage.trim()}
               size="lg"
               className="h-[60px] w-[60px] rounded-xl bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white shadow-lg border-0 disabled:opacity-50"
               title="🚀 Send your farming question"
@@ -562,50 +718,52 @@ I can provide advice specific to your location, crops, and farming conditions. W
             </Button>
           </div>
         </div>
-        
+
         {/* FARMER-FRIENDLY QUICK TIPS */}
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Badge 
-            variant="secondary" 
-            className="text-xs bg-emerald-100 text-emerald-700 border-emerald-200 cursor-pointer hover:bg-emerald-200 transition-colors animate-fade-in"
-            onClick={() => setInputMessage("What crops grow best in my soil type?")}
-          >
-            🌱 Crop Selection
-          </Badge>
-          <Badge 
-            variant="secondary" 
-            className="text-xs bg-blue-100 text-blue-700 border-blue-200 cursor-pointer hover:bg-blue-200 transition-colors animate-fade-in"
-            onClick={() => setInputMessage("How do I identify plant diseases?")}
-            style={{ animationDelay: '0.1s' }}
-          >
-            🦠 Disease Help
-          </Badge>
-          <Badge 
-            variant="secondary" 
-            className="text-xs bg-orange-100 text-orange-700 border-orange-200 cursor-pointer hover:bg-orange-200 transition-colors animate-fade-in"
-            onClick={() => setInputMessage("What are current market prices?")}
-            style={{ animationDelay: '0.2s' }}
-          >
-            💰 Market Prices
-          </Badge>
-          <Badge 
-            variant="secondary" 
-            className="text-xs bg-purple-100 text-purple-700 border-purple-200 cursor-pointer hover:bg-purple-200 transition-colors animate-fade-in"
-            onClick={() => setInputMessage("Weather forecast for farming")}
-            style={{ animationDelay: '0.3s' }}
-          >
-            🌤️ Weather Info
-          </Badge>
-          <Badge 
-            variant="secondary" 
-            className="text-xs bg-yellow-100 text-yellow-700 border-yellow-200 cursor-pointer hover:bg-yellow-200 transition-colors animate-fade-in"
-            onClick={() => setInputMessage("Best fertilizers for my crops")}
-            style={{ animationDelay: '0.4s' }}
-          >
-            🌿 Fertilizers
-          </Badge>
-        </div>
-        
+        {!inputDisabled && (
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Badge
+              variant="secondary"
+              className="text-xs bg-emerald-100 text-emerald-700 border-emerald-200 cursor-pointer hover:bg-emerald-200 transition-colors animate-fade-in"
+              onClick={() => setInputMessage("What crops grow best in my soil type?")}
+            >
+              🌱 Crop Selection
+            </Badge>
+            <Badge
+              variant="secondary"
+              className="text-xs bg-blue-100 text-blue-700 border-blue-200 cursor-pointer hover:bg-blue-200 transition-colors animate-fade-in"
+              onClick={() => setInputMessage("How do I identify plant diseases?")}
+              style={{ animationDelay: '0.1s' }}
+            >
+              🦠 Disease Help
+            </Badge>
+            <Badge
+              variant="secondary"
+              className="text-xs bg-orange-100 text-orange-700 border-orange-200 cursor-pointer hover:bg-orange-200 transition-colors animate-fade-in"
+              onClick={() => setInputMessage("What are current market prices?")}
+              style={{ animationDelay: '0.2s' }}
+            >
+              💰 Market Prices
+            </Badge>
+            <Badge
+              variant="secondary"
+              className="text-xs bg-purple-100 text-purple-700 border-purple-200 cursor-pointer hover:bg-purple-200 transition-colors animate-fade-in"
+              onClick={() => setInputMessage("Weather forecast for farming")}
+              style={{ animationDelay: '0.3s' }}
+            >
+              🌤️ Weather Info
+            </Badge>
+            <Badge
+              variant="secondary"
+              className="text-xs bg-yellow-100 text-yellow-700 border-yellow-200 cursor-pointer hover:bg-yellow-200 transition-colors animate-fade-in"
+              onClick={() => setInputMessage("Best fertilizers for my crops")}
+              style={{ animationDelay: '0.4s' }}
+            >
+              🌿 Fertilizers
+            </Badge>
+          </div>
+        )}
+
         {/* HELPFUL INSTRUCTIONS */}
         <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
           <span className="flex items-center gap-2">
@@ -620,7 +778,7 @@ I can provide advice specific to your location, crops, and farming conditions. W
           </span>
           <span className="text-emerald-600 font-medium flex items-center gap-1">
             <span className="w-2 h-2 bg-green-400 rounded-full"></span>
-            AI Model: {localStorage.getItem("selectedModel")?.split("/")[1]?.split(":")[0] || "deepseek"}
+            AI Model: {localStorage.getItem("selectedModel") || "gemini-2.0-flash"}
           </span>
         </div>
       </div>

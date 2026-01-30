@@ -32,7 +32,7 @@ const LANGUAGES = [
 ];
 
 export default function Settings() {
-  const { user, profile, updateProfile } = useAuth();
+  const { user, profile, updateProfile, refreshProfile } = useAuth();
   const { toast } = useToast();
   const [isLoading, setIsLoading] = useState(false);
   const [formData, setFormData] = useState({
@@ -64,24 +64,51 @@ export default function Settings() {
   const handleSave = async () => {
     setIsLoading(true);
     try {
-      const { error } = await updateProfile(formData as any);
+      // Prepare updates - include API keys even if empty (to allow clearing)
+      const updates: any = {
+        full_name: formData.full_name,
+        preferred_language: formData.preferred_language,
+        sms_notifications: formData.sms_notifications,
+        email_notifications: formData.email_notifications,
+        app_notifications: formData.app_notifications,
+      };
+
+      // Include API keys - allow empty strings to clear them
+      if (formData.gemini_api_key !== undefined) {
+        updates.gemini_api_key = formData.gemini_api_key || null;
+      }
+      if (formData.huggingface_api_key !== undefined) {
+        updates.huggingface_api_key = formData.huggingface_api_key || null;
+      }
+      if (formData.kaggle_api_key !== undefined) {
+        updates.kaggle_api_key = formData.kaggle_api_key || null;
+      }
+
+      const { error } = await updateProfile(updates);
       
       if (error) {
+        console.error('Profile update error:', error);
         toast({
           title: "Error",
-          description: "Failed to update settings. Please try again.",
+          description: error.message || "Failed to update settings. Please try again.",
           variant: "destructive",
         });
       } else {
+        // Refresh profile to get updated API keys
+        if (refreshProfile) {
+          await refreshProfile();
+        }
+        
         toast({
           title: "Settings updated",
-          description: "Your preferences have been saved successfully.",
+          description: "Your preferences have been saved successfully. You can now use the chat assistant.",
         });
       }
     } catch (error) {
+      console.error('Settings save error:', error);
       toast({
         title: "Error",
-        description: "An unexpected error occurred. Please try again.",
+        description: error instanceof Error ? error.message : "An unexpected error occurred. Please try again.",
         variant: "destructive",
       });
     } finally {
